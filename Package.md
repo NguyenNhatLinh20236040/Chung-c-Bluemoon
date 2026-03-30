@@ -1,28 +1,19 @@
-# Danh sách lệnh npm install cho FE
+# Danh sách package cần cài cho Backend
 
-Dưới đây là các lệnh npm install cần thiết để cài đặt toàn bộ các package cho phần FE của dự án này.
+Chạy các lệnh sau trong thư mục BE để cài đặt đầy đủ các package cần thiết:
 
-## Cài đặt tất cả dependencies và devDependencies
-
-```bash
-npm install
+```
+npm install express cors bcryptjs jsonwebtoken dayjs express-rate-limit @vercel/kv
 ```
 
-## Hoặc cài đặt từng package riêng lẻ
+## Ý nghĩa các package:
+- **express**: Framework backend chính
+- **cors**: Hỗ trợ CORS cho API
+- **bcryptjs**: Mã hóa mật khẩu
+- **jsonwebtoken**: Xác thực JWT
+- **dayjs**: Xử lý ngày giờ
+- **express-rate-limit**: Giới hạn số lần request (rate limiting)
+- **@vercel/kv**: Kết nối Vercel KV/Upstash Redis
 
-### Dependencies
-
-```bash
-npm install @vercel/edge-config axios chart.js cors dayjs html-to-image html2canvas jspdf react react-chartjs-2 react-dom react-icons react-router-dom
-```
-
-### DevDependencies
-
-```bash
-npm install -D @eslint/js @tailwindcss/cli @tailwindcss/postcss @types/react @types/react-dom @vitejs/plugin-react autoprefixer eslint eslint-plugin-react-hooks eslint-plugin-react-refresh globals postcss tailwindcss vite
-```
-
-> **Lưu ý:**
->
-> - Chạy `npm install` trong thư mục FE để tự động cài đặt tất cả các package trên.
-> - Nếu bạn muốn cài đặt từng package riêng lẻ, hãy sử dụng các lệnh ở trên.
+---
+Bạn chỉ cần chạy 1 lệnh trên là đủ để cài toàn bộ dependencies cho backend.

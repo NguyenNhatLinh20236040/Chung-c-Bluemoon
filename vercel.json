@@ -1,17 +1,18 @@
 {
   "version": 2,
+  "builds": [
+    {
+      "src": "BE/app.js",
+      "use": "@vercel/node",
+      "config": {
+        "includeFiles": ["BE/package.json", "BE/node_modules/**"]
+      }
+    }
+  ],
   "routes": [
     {
-      "src": "/api/(.*)",
-      "dest": "BE/app.js"
-    },
-    {
-      "src": "/assets/(.*)",
-      "dest": "FE/dist/assets/$1"
-    },
-    {
       "src": "/(.*)",
-      "dest": "index.html"
+      "dest": "BE/app.js"
     }
   ]
 }

@@ -1,182 +1,244 @@
-// PATCH: cập nhật trạng thái thanh toán (state) cho payment
-// index.js
+// app.js
+// Backend dùng Express + Vercel KV + Brevo SDK
+// Database: Vercel KV (Upstash Redis – NoSQL, key-value)
+
 const dayjs = require("dayjs");
 const utc = require("dayjs/plugin/utc");
 const timezone = require("dayjs/plugin/timezone");
 dayjs.extend(utc);
 dayjs.extend(timezone);
 const express = require("express");
-const mysql = require("mysql2");
+const rateLimit = require("express-rate-limit");
+const cors = require("cors");
+const brevo = require("@getbrevo/brevo");
+const crypto = require("crypto");
+
 const app = express();
-const port = process.env.PORT;
-const cors = require("cors"); // <-- THÊM DÒNG NÀY
 
-app.use(express.json());
+app.set("trust proxy", 1);
 
+// ================== CORS ==================
 const allowedOrigins = [
-  "https://it-3180-2025-1-se-08.vercel.app", // Link FE 1 của bạn
-  "https://testing-deployment-fe.vercel.app", // Link FE 2
-  "http://localhost:3000", // Thêm các cổng local khác nếu cần
+  "https://it-3180-2025-1-se-08.vercel.app",
+  "https://testing-deployment-fe.vercel.app",
+  "http://localhost:3000",
 ];
 
 const corsOptions = {
-  // 2. Sửa "origin" để dùng mảng
-  origin: function (origin, callback) {
-    // Kiểm tra xem 'origin' (nơi gửi request) có nằm trong danh sách 'allowedOrigins' không
-    if (allowedOrigins.indexOf(origin) !== -1 || !origin) {
-      // Nếu có (hoặc nếu là request không có origin như Postman), cho phép
-      callback(null, true);
-    } else {
-      // Nếu không, từ chối
-      callback(new Error("Not allowed by CORS"));
-    }
-  },
-  methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE"],
+  origin: allowedOrigins,
+  methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE", "OPTIONS"],
   credentials: true,
   optionsSuccessStatus: 200,
 };
 
 app.use(cors(corsOptions));
+app.options("*", cors(corsOptions));
+app.use(express.json());
 
-// --- MySQL connection (sử dụng POOL) ---
-const db = mysql.createPool({
-  host: process.env.DB_HOST,
-  port: process.env.DB_PORT,
-  user: process.env.DB_USER,
-  password: process.env.DB_PASS,
-  database: process.env.DB_NAME,
-  waitForConnections: true,
-  connectionLimit: 10,
-  queueLimit: 0,
-  ssl: {
-    ca: process.env.VERCEL_CA_CERT,
-    rejectUnauthorized: false,
-  },
+// ================== RATE LIMITING ==================
+const loginLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 6,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Đăng nhập quá nhiều lần. Vui lòng thử lại sau 1 phút" },
+  skip: (req, res) => req.method === "OPTIONS",
 });
 
-// -------- Root --------
-app.get("/", (req, res) => {
-  res.send("Hello Express!");
-});
+const { kv } = require("@vercel/kv");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
 
-// -------- US-001: Residents CRUD --------
+// ================== JWT CONFIG ==================
+const JWT_SECRET = process.env.JWT_SECRET || "your_jwt_secret_key";
+const JWT_EXPIRES_IN = "7d";
 
-// GET all users
-app.get("/residents", (req, res) => {
-  const sql = `SELECT * FROM user ORDER BY id`;
-  db.query(sql, (err, results) => {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json(results);
-  });
-});
-
-// GET single user
-app.get("/residents/:id", (req, res) => {
-  const { id } = req.params;
-  const sql = `SELECT * FROM user WHERE id = ?`;
-  db.query(sql, [id], (err, results) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (results.length === 0)
-      return res.status(404).json({ error: "User not found" });
-    res.json(results[0]);
-  });
-});
-
-// POST create user
-app.post("/residents", (req, res) => {
-  const {
-    first_name,
-    last_name,
-    phone,
-    apartment_id,
-    cccd,
-    birth_date,
-    role,
-    residency_status,
-    email,
-    password,
-  } = req.body || {};
-  if (!first_name || !last_name || !phone || !apartment_id || !password) {
-    return res.status(400).json({
-      error:
-        "Thiếu trường bắt buộc: first_name, last_name, phone, apartment_id, password",
-    });
+// ================== BREVO CONFIG ==================
+function getBrevoInstance() {
+  const apiKey = process.env.BREVO_API_KEY;
+  if (!apiKey) {
+    throw new Error("Missing BREVO_API_KEY");
   }
 
-  const full_name = `${first_name.trim()} ${last_name.trim()}`;
-  const sql = `INSERT INTO user 
-    (full_name, first_name, last_name, phone, apartment_id, cccd, birth_date, role, residency_status, email, password)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+  let TransactionalEmailsApi = brevo.TransactionalEmailsApi;
+  if (!TransactionalEmailsApi && brevo.default) {
+    TransactionalEmailsApi = brevo.default.TransactionalEmailsApi;
+  }
 
-  db.query(
-    sql,
-    [
+  if (!TransactionalEmailsApi) {
+    throw new Error("Lỗi thư viện Brevo: Class not found");
+  }
+
+  const apiInstance = new TransactionalEmailsApi();
+  apiInstance.setApiKey(0, apiKey);
+  return apiInstance;
+}
+
+// ================== HELPER: ID & KEY ==================
+
+async function nextId(seqKey) {
+  const id = await kv.incr(seqKey);
+  return id;
+}
+
+function residentKey(id) {
+  return `residents:${id}`;
+}
+
+function paymentKey(id) {
+  return `payments:${id}`;
+}
+
+function notificationKey(id) {
+  return `notifications:${id}`;
+}
+
+function serviceKey(id) {
+  return `services:${id}`;
+}
+
+function formKey(id) {
+  return `forms:${id}`;
+}
+
+// ================== ROOT & HEALTH ==================
+app.get("/", (req, res) => {
+  res.send("Hello Express + Vercel KV + Brevo!");
+});
+
+app.get("/health", (req, res) => res.json({ ok: true }));
+
+// ====================================================
+// =============== RESIDENTS (US-001) =================
+// ====================================================
+
+async function updateResidentIndexes(oldUser, newUser) {
+  if (oldUser?.email && oldUser.email !== newUser.email) {
+    await kv.del(`login:email:${oldUser.email}`);
+  }
+  if (newUser.email) {
+    await kv.set(`login:email:${newUser.email}`, newUser.id);
+  }
+
+  if (oldUser?.phone && oldUser.phone !== newUser.phone) {
+    await kv.del(`login:phone:${oldUser.phone}`);
+  }
+  if (newUser.phone) {
+    await kv.set(`login:phone:${newUser.phone}`, newUser.id);
+  }
+
+  const oldIsOwner =
+    oldUser &&
+    oldUser.residency_status &&
+    String(oldUser.residency_status).toLowerCase() === "chủ hộ";
+  const newIsOwner =
+    newUser &&
+    newUser.residency_status &&
+    String(newUser.residency_status).toLowerCase() === "chủ hộ";
+
+  if (
+    oldIsOwner &&
+    (!newIsOwner || oldUser.apartment_id !== newUser.apartment_id)
+  ) {
+    await kv.del(`residents:ownerByApartment:${oldUser.apartment_id}`);
+  }
+  if (newIsOwner) {
+    await kv.set(
+      `residents:ownerByApartment:${newUser.apartment_id}`,
+      newUser.id
+    );
+  }
+}
+
+app.get("/residents", async (req, res) => {
+  try {
+    const ids = await kv.zrange("residents:all", 0, -1);
+    const residents = await Promise.all(
+      ids.map((id) => kv.get(residentKey(id)))
+    );
+    res.json(residents.filter(Boolean));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/residents/:id", async (req, res) => {
+  const { id } = req.params;
+  try {
+    const r = await kv.get(residentKey(id));
+    if (!r) return res.status(404).json({ error: "User not found" });
+    res.json(r);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/residents", async (req, res) => {
+  try {
+    const {
+      first_name,
+      last_name,
+      phone,
+      apartment_id,
+      cccd,
+      birth_date,
+      role,
+      residency_status,
+      email,
+      password,
+    } = req.body || {};
+    if (!first_name || !last_name || !phone || !apartment_id || !password) {
+      return res.status(400).json({
+        error:
+          "Thiếu trường bắt buộc: first_name, last_name, phone, apartment_id, password",
+      });
+    }
+
+    const id = await nextId("seq:resident");
+    const full_name = `${first_name.trim()} ${last_name.trim()}`;
+    const saltRounds = 10;
+    const hashedPassword = await bcrypt.hash(password, saltRounds);
+
+    const normalizedEmail = email ? email.trim().toLowerCase() : null;
+
+    const user = {
+      id,
       full_name,
       first_name,
       last_name,
       phone,
       apartment_id,
-      cccd || null,
-      birth_date || null,
-      role || null,
-      residency_status || null,
-      email || null,
-      password,
-    ],
-    (err, result) => {
-      if (err) return res.status(500).json({ error: err.message });
-      res
-        .status(201)
-        .json({ message: "Thêm người dùng thành công", id: result.insertId });
-    }
-  );
+      cccd: cccd || null,
+      birth_date: birth_date || null,
+      role: role || null,
+      residency_status: residency_status || null,
+      email: normalizedEmail,
+      password: hashedPassword,
+      state: "active",
+    };
+
+    await kv.set(residentKey(id), user);
+    await kv.zadd("residents:all", { score: id, member: String(id) });
+    await updateResidentIndexes(null, user);
+
+    res.status(201).json({ message: "Thêm người dùng thành công", id: id });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// PUT update user
-app.put("/residents/:id", (req, res) => {
+app.put("/residents/:id", async (req, res) => {
   const { id } = req.params;
-  const {
-    first_name,
-    last_name,
-    phone,
-    apartment_id,
-    state,
-    cccd,
-    birth_date,
-    role,
-    residency_status,
-    email,
-    password,
-  } = req.body || {};
   if (!id) return res.status(400).json({ error: "Thiếu id" });
 
-  const full_name =
-    first_name && last_name
-      ? `${first_name.trim()} ${last_name.trim()}`
-      : undefined;
+  try {
+    const existing = await kv.get(residentKey(id));
+    if (!existing)
+      return res.status(404).json({ error: "Không tìm thấy người dùng" });
 
-  const sql = `
-    UPDATE user
-    SET first_name = COALESCE(?, first_name),
-        last_name = COALESCE(?, last_name),
-        full_name = COALESCE(?, full_name),
-        phone = COALESCE(?, phone),
-        apartment_id = COALESCE(?, apartment_id),
-        state = COALESCE(?, state),
-        cccd = COALESCE(?, cccd),
-        birth_date = COALESCE(?, birth_date),
-        role = COALESCE(?, role),
-        residency_status = COALESCE(?, residency_status),
-        email = COALESCE(?, email),
-        password = COALESCE(?, password)
-    WHERE id = ?
-  `;
-  db.query(
-    sql,
-    [
+    const {
       first_name,
       last_name,
-      full_name,
       phone,
       apartment_id,
       state,
@@ -186,31 +248,283 @@ app.put("/residents/:id", (req, res) => {
       residency_status,
       email,
       password,
-      id,
-    ],
-    (err, result) => {
-      if (err) return res.status(500).json({ error: err.message });
-      if (result.affectedRows === 0)
-        return res.status(404).json({ error: "Không tìm thấy người dùng" });
-      res.json({ message: "Cập nhật thành công" });
+    } = req.body || {};
+
+    const updated = { ...existing };
+
+    if (first_name !== undefined && first_name !== null)
+      updated.first_name = first_name;
+    if (last_name !== undefined && last_name !== null)
+      updated.last_name = last_name;
+
+    if (
+      (first_name !== undefined && first_name !== null) ||
+      (last_name !== undefined && last_name !== null)
+    ) {
+      const f = first_name !== undefined ? first_name : existing.first_name;
+      const l = last_name !== undefined ? last_name : existing.last_name;
+      updated.full_name = `${(f || "").trim()} ${(l || "").trim()}`;
     }
-  );
+
+    if (phone !== undefined && phone !== null) updated.phone = phone;
+    if (apartment_id !== undefined && apartment_id !== null)
+      updated.apartment_id = apartment_id;
+    if (state !== undefined && state !== null) updated.state = state;
+    if (cccd !== undefined && cccd !== null) updated.cccd = cccd;
+    if (birth_date !== undefined && birth_date !== null)
+      updated.birth_date = birth_date;
+    if (role !== undefined && role !== null) updated.role = role;
+    if (residency_status !== undefined && residency_status !== null)
+      updated.residency_status = residency_status;
+
+    if (email !== undefined && email !== null)
+      updated.email = email.trim().toLowerCase();
+
+    if (password !== undefined && password !== null) {
+      const saltRounds = 10;
+      updated.password = await bcrypt.hash(password, saltRounds);
+    }
+
+    await kv.set(residentKey(id), updated);
+    await updateResidentIndexes(existing, updated);
+
+    res.json({ message: "Cập nhật thành công" });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// DELETE user
-app.delete("/residents/:id", (req, res) => {
+app.delete("/residents/:id", async (req, res) => {
   const { id } = req.params;
-  db.query("DELETE FROM user WHERE id = ?", [id], (err, result) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (result.affectedRows === 0)
-      return res.status(404).json({ error: "Không tìm thấy người dùng" });
-    res.json({ message: "Xóa thành công" });
-  });
+  if (!id) return res.status(400).json({ error: "Thiếu id" });
+
+  try {
+    const user = await kv.get(residentKey(id));
+    if (!user) {
+      return res.status(404).json({ error: "Không tìm thấy cư dân" });
+    }
+
+    const currentState = user.state;
+    if (currentState && String(currentState).toLowerCase() === "inactive") {
+      return res.json({
+        message: "Resident đã ở trạng thái inactive (đã xóa mềm trước đó)",
+      });
+    }
+
+    user.state = "inactive";
+    await kv.set(residentKey(id), user);
+
+    res.json({
+      message: "Resident soft-deleted (state set to inactive)",
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// -------- US-008: Payments --------
+// ====================================================
+// ============= AUTHENTICATION & PASSWORD ============
+// ====================================================
 
-// GET mock fees
+app.post("/forgot-password", async (req, res) => {
+  const { email } = req.body;
+
+  if (!email) {
+    return res.status(400).json({ error: "Vui lòng nhập email" });
+  }
+
+  try {
+    const normalizedEmail = email.trim().toLowerCase();
+    const userId = await kv.get(`login:email:${normalizedEmail}`);
+
+    if (!userId) {
+      return res
+        .status(404)
+        .json({ error: "Email không tồn tại trong hệ thống" });
+    }
+
+    const resetToken = crypto.randomBytes(20).toString("hex");
+    await kv.set(`reset_token:${resetToken}`, userId, { ex: 900 });
+
+    const frontendUrl =
+      req.get("origin") || "https://it-3180-2025-1-se-08.vercel.app";
+    const resetLink = `${frontendUrl}/reset-password?token=${resetToken}`;
+    const senderEmail = process.env.EMAIL_USER || "no-reply@bluemoon.com";
+
+    const apiInstance = getBrevoInstance();
+
+    const sendSmtpEmail = {
+      subject: "Phản hồi yêu cầu đặt lại mật khẩu của người dùng",
+      sender: { name: "Ban quản trị chung cư Blue Moon", email: senderEmail },
+      to: [{ email: normalizedEmail }],
+      htmlContent: `
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; border: 1px solid #e0e0e0; border-radius: 8px; overflow: hidden;">
+      <div style="background-color: #0056b3; padding: 20px; text-align: center;">
+        <h2 style="color: #ffffff; margin: 0;">Khôi phục mật khẩu</h2>
+      </div>
+      
+      <div style="padding: 20px;">
+        <p>Xin chào người dùng,</p>
+        
+        <p>Hệ thống đã nhận được yêu cầu đặt lại mật khẩu cho tài khoản của bạn tại <strong>Chung cư Blue Moon</strong>.</p>
+        
+        <p>Để tiếp tục, vui lòng nhấn vào nút bên dưới để thiết lập mật khẩu mới:</p>
+        
+        <div style="text-align: center; margin: 30px 0;">
+          <a href="${resetLink}" target="_blank" style="background-color: #007bff; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 5px; font-weight: bold; display: inline-block;">Đặt lại mật khẩu ngay</a>
+        </div>
+        
+        <p style="font-style: italic; color: #dc3545;">⚠️ Lưu ý: Liên kết này sẽ hết hạn sau <strong>15 phút</strong> vì lý do bảo mật.</p>
+        
+        <p style="color: #666; font-size: 0.9em; margin-top: 20px; border-top: 1px solid #eee; padding-top: 10px;">
+          Nếu bạn không thực hiện yêu cầu này, vui lòng bỏ qua email này hoặc liên hệ với ban quản trị nếu bạn nghi ngờ có truy cập trái phép.
+        </p>
+      </div>
+      
+      <div style="background-color: #f8f9fa; padding: 15px; text-align: center; font-size: 0.8em; color: #888;">
+        &copy; ${new Date().getFullYear()} Ban quản trị chung cư Blue Moon. All rights reserved.
+      </div>
+    </div>
+  `,
+    };
+
+    const data = await apiInstance.sendTransacEmail(sendSmtpEmail);
+    res.json({ message: "Email sent success", messageId: data.messageId });
+  } catch (err) {
+    console.error("Forgot Password Error:", err.message);
+    res.status(500).json({
+      error: "Lỗi hệ thống khi gửi email: " + err.message,
+    });
+  }
+});
+
+app.post("/reset-password", async (req, res) => {
+  const { token, new_password } = req.body;
+
+  if (!token || !new_password) {
+    return res.status(400).json({ error: "Thiếu token hoặc mật khẩu mới" });
+  }
+
+  try {
+    const userId = await kv.get(`reset_token:${token}`);
+    if (!userId) {
+      return res
+        .status(400)
+        .json({ error: "Liên kết không hợp lệ hoặc đã hết hạn" });
+    }
+
+    const userKey = residentKey(userId);
+    const user = await kv.get(userKey);
+    if (!user) {
+      return res.status(404).json({ error: "Người dùng không tồn tại" });
+    }
+
+    const saltRounds = 10;
+    const hashedPassword = await bcrypt.hash(new_password, saltRounds);
+
+    user.password = hashedPassword;
+    user.updated_at = new Date().toISOString();
+    await kv.set(userKey, user);
+    await kv.del(`reset_token:${token}`);
+
+    res.json({ message: "Đổi mật khẩu thành công" });
+  } catch (err) {
+    console.error("Reset Password Error:", err);
+    res.status(500).json({ error: "Lỗi hệ thống" });
+  }
+});
+
+// ====================================================
+// ====================== LOGIN =======================
+// ====================================================
+
+app.post("/login", loginLimiter, async (req, res) => {
+  const { username, password, role } = req.body || {};
+
+  if (!username || !password || !role) {
+    return res.status(400).json({ error: "Thiếu thông tin đăng nhập" });
+  }
+
+  try {
+    const cleanUsername = username.trim();
+    const normalizedUsername = cleanUsername.toLowerCase();
+    let id = null;
+
+    // 1. Tìm theo Email chuẩn (lowercase)
+    id = await kv.get(`login:email:${normalizedUsername}`);
+
+    // 2. Nếu không thấy, tìm theo Email gốc (legacy)
+    if (!id) {
+      id = await kv.get(`login:email:${cleanUsername}`);
+    }
+
+    // 3. Nếu vẫn không thấy, tìm theo Phone
+    if (!id) {
+      id = await kv.get(`login:phone:${cleanUsername}`);
+    }
+
+    if (!id) {
+      return res.status(404).json({ error: "Tài khoản không tồn tại" });
+    }
+
+    const user = await kv.get(residentKey(id));
+    if (!user) {
+      return res.status(404).json({ error: "Dữ liệu người dùng lỗi" });
+    }
+
+    const userState = String(user.state || "inactive").toLowerCase();
+    if (userState !== "active") {
+      return res.status(403).json({
+        error: "Tài khoản chưa kích hoạt hoặc đã bị khóa",
+      });
+    }
+
+    if (user.role !== role) {
+      return res.status(403).json({
+        error: `Tài khoản này không có quyền truy cập với vai trò ${role}`,
+      });
+    }
+
+    const match = await bcrypt.compare(password, user.password);
+    if (!match) {
+      return res.status(401).json({ error: "Mật khẩu không chính xác" });
+    }
+
+    const safeUser = { ...user };
+    delete safeUser.password;
+
+    const token = jwt.sign(
+      {
+        id: user.id,
+        role: user.role,
+        full_name: user.full_name,
+        apartment_id: user.apartment_id,
+        email: user.email,
+      },
+      JWT_SECRET,
+      { expiresIn: JWT_EXPIRES_IN }
+    );
+
+    res.json({ message: "Đăng nhập thành công", user: safeUser, token });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Lỗi hệ thống" });
+  }
+});
+
+// ====================================================
+// ==================== PAYMENTS ======================
+// ====================================================
+
+function decoratePayment(p) {
+  if (!p) return p;
+  return {
+    ...p,
+    is_paid: p.state === 1,
+    status_text: p.state === 1 ? "Đã thanh toán" : "Chưa thanh toán",
+  };
+}
+
 app.get("/fees", (req, res) => {
   res.json([
     { id: 1, description: "Phí quản lý tháng 10", amount: 300000 },
@@ -218,487 +532,833 @@ app.get("/fees", (req, res) => {
   ]);
 });
 
-// POST create payment (generate transaction_ref)
-app.post("/payment", (req, res) => {
-  const { resident_id, amount, feetype, payment_form } = req.body || {};
-  if (!resident_id || !amount) {
-    return res.status(400).json({ error: "Thiếu resident_id hoặc amount" });
-  }
+app.post("/payments", async (req, res) => {
+  try {
+    const { resident_id, amount, feetype, payment_form } = req.body || {};
+    if (!resident_id || !amount) {
+      return res.status(400).json({ error: "Thiếu resident_id hoặc amount" });
+    }
 
-  // transaction ref
-  const transactionRef = `TRX_${Date.now()}`;
+    const id = await nextId("seq:payment");
+    const transaction_ref = `TRX_${Date.now()}`;
+    const nowIso = new Date().toISOString();
 
-  const sql = `INSERT INTO payments 
-    (resident_id, amount, state, transaction_ref, feetype, payment_date, payment_form)
-    VALUES (?, ?, 0, ?, ?, NULL, ?)`;
-
-  db.query(
-    sql,
-    [
+    const payment = {
+      id,
       resident_id,
       amount,
-      transactionRef,
-      feetype || null,
-      payment_form || null,
-    ],
-    (err, result) => {
-      if (err) return res.status(500).json({ error: err.message });
-      res.status(201).json({
-        message: "Tạo giao dịch thành công",
-        transaction_ref: transactionRef,
-        payment_id: result.insertId,
+      state: 0,
+      transaction_ref,
+      feetype: feetype || null,
+      payment_date: null,
+      payment_form: payment_form || null,
+      provider_tx_id: null,
+      payer_account: null,
+      payer_name: null,
+      verification_method: null,
+      verified_at: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    await kv.set(paymentKey(id), payment);
+    await kv.zadd("payments:all", {
+      score: Date.parse(nowIso),
+      member: String(id),
+    });
+    await kv.zadd(`payments:resident:${resident_id}`, {
+      score: Date.parse(nowIso),
+      member: String(id),
+    });
+    await kv.set(`payments:txref:${transaction_ref}`, id);
+
+    res.status(201).json({
+      message: "Tạo giao dịch thành công",
+      transaction_ref,
+      payment_id: id,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/payments/callback", async (req, res) => {
+  try {
+    const transaction_ref = String(req.body?.transaction_ref || "").trim();
+    const statusRaw = String(req.body?.status || "").trim();
+    const status = statusRaw.toLowerCase();
+
+    const allowed = new Set(["success", "failed"]);
+    if (!transaction_ref || !allowed.has(status)) {
+      return res
+        .status(400)
+        .json({ error: "transaction_ref hoặc status không hợp lệ" });
+    }
+
+    const paymentId = await kv.get(`payments:txref:${transaction_ref}`);
+    if (!paymentId) {
+      return res.status(409).json({
+        error: "Không tìm thấy transaction pending hoặc đã được xác nhận",
       });
     }
-  );
-});
+    const key = paymentKey(paymentId);
+    const payment = await kv.get(key);
+    if (!payment || payment.state !== 0) {
+      return res.status(409).json({
+        error:
+          "Không cập nhật được: không tìm thấy transaction pending hoặc đã được xác nhận trước đó",
+      });
+    }
 
-// POST payment callback (webhook mock)
-app.post("/payment/callback", (req, res) => {
-  console.log("callback body:", req.body);
-
-  const transaction_ref = String(req.body?.transaction_ref || "").trim();
-  const statusRaw = String(req.body?.status || "").trim();
-  const status = statusRaw.toLowerCase();
-
-  // Accept 'success' and 'failed'
-  const allowed = new Set(["success", "failed"]);
-  if (!transaction_ref || !allowed.has(status)) {
-    return res
-      .status(400)
-      .json({ error: "transaction_ref hoặc status không hợp lệ" });
-  }
-
-  // If success -> set state = 1 (paid). If failed -> state stays 0 (or mark failed; we keep it 0).
-  if (status === "success") {
-    const sql = `
-      UPDATE payments
-      SET state = 1,
-          provider_tx_id = COALESCE(?, provider_tx_id),
-          payer_account = COALESCE(?, payer_account),
-          payer_name = COALESCE(?, payer_name),
-          verification_method = 'webhook',
-          verified_at = NOW(),
-          updated_at = NOW()
-      WHERE transaction_ref = ? AND state = 0
-    `;
     const { provider_tx_id, payer_account, payer_name } = req.body;
-    db.query(
-      sql,
-      [
-        provider_tx_id || null,
-        payer_account || null,
-        payer_name || null,
-        transaction_ref,
-      ],
-      (err, result) => {
-        if (err) return res.status(500).json({ error: err.message });
-        if (result.affectedRows === 0) {
-          return res.status(409).json({
-            error:
-              "Không cập nhật được: không tìm thấy transaction pending hoặc đã được xác nhận trước đó",
-          });
-        }
-        return res.json({
-          message: "Cập nhật trạng thái giao dịch thành công",
-        });
-      }
-    );
-  } else {
-    // failed case: update provider_tx_id and leave state = 0 (pending/failed); we do idempotent update only if state = 0
-    const sql = `
-      UPDATE payments
-      SET provider_tx_id = COALESCE(?, provider_tx_id),
-          payer_account = COALESCE(?, payer_account),
-          payer_name = COALESCE(?, payer_name),
-          verification_method = 'webhook',
-          updated_at = NOW()
-      WHERE transaction_ref = ? AND state = 0
-    `;
-    const { provider_tx_id, payer_account, payer_name } = req.body;
-    db.query(
-      sql,
-      [
-        provider_tx_id || null,
-        payer_account || null,
-        payer_name || null,
-        transaction_ref,
-      ],
-      (err, result) => {
-        if (err) return res.status(500).json({ error: err.message });
-        if (result.affectedRows === 0) {
-          return res.status(409).json({
-            error:
-              "Không cập nhật được: không tìm thấy transaction pending hoặc đã được xác nhận trước đó",
-          });
-        }
-        return res.json({
-          message: "Giao dịch đánh dấu failed/ignored (đã ghi provider info)",
-        });
-      }
-    );
+
+    if (status === "success") {
+      payment.state = 1;
+      payment.provider_tx_id = provider_tx_id || payment.provider_tx_id;
+      payment.payer_account = payer_account || payment.payer_account;
+      payment.payer_name = payer_name || payment.payer_name;
+      payment.verification_method = "webhook";
+      payment.verified_at = new Date().toISOString();
+      payment.updated_at = new Date().toISOString();
+
+      await kv.set(key, payment);
+      return res.json({
+        message: "Cập nhật trạng thái giao dịch thành công",
+      });
+    } else {
+      payment.provider_tx_id = provider_tx_id || payment.provider_tx_id;
+      payment.payer_account = payer_account || payment.payer_account;
+      payment.payer_name = payer_name || payment.payer_name;
+      payment.verification_method = "webhook";
+      payment.updated_at = new Date().toISOString();
+
+      await kv.set(key, payment);
+      return res.json({
+        message: "Giao dịch đánh dấu failed/ignored (đã ghi provider info)",
+      });
+    }
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
-// -------- US-009: Payment status (by resident) --------
-app.get("/payment-status", (req, res) => {
+app.get("/payment-status", async (req, res) => {
   const { resident_id } = req.query;
   if (!resident_id) return res.status(400).json({ error: "Thiếu resident_id" });
 
-  const sql = `SELECT * FROM payments WHERE resident_id = ? ORDER BY created_at DESC`;
-  db.query(sql, [resident_id], (err, results) => {
-    if (err) return res.status(500).json({ error: err.message });
-    // map state (0/1) to readable
-    const mapped = results.map((r) => ({
-      ...r,
-      is_paid: r.state === 1,
-      status_text: r.state === 1 ? "Đã thanh toán" : "Chưa thanh toán",
-    }));
+  try {
+    const ids = await kv.zrange(`payments:residents:${resident_id}`, 0, -1, {
+      rev: true,
+    });
+
+    const payments = await Promise.all(ids.map((id) => kv.get(paymentKey(id))));
+    const mapped = payments.filter(Boolean).map(decoratePayment);
     res.json(mapped);
-  });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// -------- Notifications (basic) --------
+app.get("/payments", async (req, res) => {
+  try {
+    const ids = await kv.zrange("payments:all", 0, -1, { rev: true });
+    const payments = await Promise.all(ids.map((id) => kv.get(paymentKey(id))));
 
-// GET all notifications (with optional join to owner's name if exists)
-app.get("/notifications", (req, res) => {
-  const sql = `
-    SELECT n.*, r.full_name AS owner_name
-    FROM notifications n
-    LEFT JOIN user r
-      ON n.apartment_id = r.apartment_id
-      AND r.residency_status = 'chủ hộ'
-    ORDER BY n.notification_date DESC
-  `;
-  db.query(sql, (err, results) => {
-    if (err) return res.status(500).json({ error: err.message });
+    const mapped = [];
+    for (const p of payments) {
+      if (!p) continue;
+      const r = await kv.get(residentKey(p.resident_id));
+      const merged = decoratePayment({
+        ...p,
+        resident_name: r?.full_name || null,
+        apartment_id: r?.apartment_id || null,
+      });
+      mapped.push(merged);
+    }
+    res.json(mapped);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/payments/by-resident/:resident_id", async (req, res) => {
+  const { resident_id } = req.params;
+  try {
+    const ids = await kv.zrange(`payments:resident:${resident_id}`, 0, -1, {
+      rev: true,
+    });
+    const payments = await Promise.all(ids.map((id) => kv.get(paymentKey(id))));
+    const mapped = [];
+    for (const p of payments) {
+      if (!p) continue;
+      const r = await kv.get(residentKey(p.resident_id));
+      const merged = decoratePayment({
+        ...p,
+        resident_name: r?.full_name || null,
+        apartment_id: r?.apartment_id || null,
+      });
+      mapped.push(merged);
+    }
+    res.json(mapped);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/payments/by-apartment/:apartment_id", async (req, res) => {
+  const { apartment_id } = req.params;
+  if (!apartment_id)
+    return res.status(400).json({ error: "Thiếu apartment_id" });
+  try {
+    const residentIds = await kv.zrange("residents:all", 0, -1);
+    const residents = await Promise.all(
+      residentIds.map((id) => kv.get(residentKey(id)))
+    );
+    const filteredResidents = residents.filter(
+      (r) => r && r.apartment_id == apartment_id
+    );
+    const payments = [];
+    for (const resident of filteredResidents) {
+      const ids = await kv.zrange(`payments:resident:${resident.id}`, 0, -1, {
+        rev: true,
+      });
+      const residentPayments = await Promise.all(
+        ids.map((id) => kv.get(paymentKey(id)))
+      );
+      for (const p of residentPayments) {
+        if (!p) continue;
+        const merged = decoratePayment({
+          ...p,
+          resident_name: resident.full_name || null,
+          apartment_id: resident.apartment_id || null,
+        });
+        payments.push(merged);
+      }
+    }
+    res.json(payments);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/payments/:id", async (req, res) => {
+  const { id } = req.params;
+  try {
+    const p = await kv.get(paymentKey(id));
+    if (!p) return res.status(404).json({ error: "Payment not found" });
+    const r = await kv.get(residentKey(p.resident_id));
+    const merged = decoratePayment({
+      ...p,
+      resident_name: r?.full_name || null,
+      apartment_id: r?.apartment_id || null,
+    });
+    res.json(merged);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch("/payments/:id", async (req, res) => {
+  const { id } = req.params;
+  const { state, feetype, amount, payment_date } = req.body || {};
+
+  try {
+    const p = await kv.get(paymentKey(id));
+    if (!p) return res.status(404).json({ error: "Không tìm thấy giao dịch" });
+
+    if (state !== undefined && (state === 0 || state === 1)) {
+      p.state = state;
+      if (state === 1) {
+        const vnDate = dayjs().tz("Asia/Ho_Chi_Minh").format("YYYY-MM-DD");
+        if (!p.payment_date) p.payment_date = vnDate;
+      } else {
+        p.payment_date = null;
+      }
+    }
+
+    if (feetype !== undefined) p.feetype = feetype;
+    if (amount !== undefined) p.amount = amount;
+    if (payment_date !== undefined) p.payment_date = payment_date || null;
+
+    p.updated_at = new Date().toISOString();
+    await kv.set(paymentKey(id), p);
+    res.json({ message: "Cập nhật giao dịch thành công" });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete("/payments/:id", async (req, res) => {
+  const { id } = req.params;
+  if (!id) return res.status(400).json({ error: "Thiếu id" });
+
+  try {
+    const p = await kv.get(paymentKey(id));
+    if (!p)
+      return res.status(404).json({ error: "Không tìm thấy giao dịch để xóa" });
+
+    await kv.del(paymentKey(id));
+    await kv.zrem("payments:all", String(id));
+    await kv.zrem(`payments:residents:${p.resident_id}`, String(id));
+    if (p.transaction_ref) {
+      await kv.del(`payments:txref:${p.transaction_ref}`);
+    }
+    res.json({ message: "Đã xóa giao dịch thành công" });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ================== NOTIFICATIONS ===================
+app.get("/notifications", async (req, res) => {
+  const { sender_name, receiver_name } = req.query; // Lấy query params
+  try {
+    const ids = await kv.zrange("notifications:all", 0, -1, { rev: true });
+    const notis = await Promise.all(
+      ids.map((id) => kv.get(notificationKey(id)))
+    );
+
+    const results = [];
+    for (const n of notis) {
+      if (!n) continue;
+
+      // Logic lọc (Filter)
+      if (sender_name && n.sender_name) {
+        if (!n.sender_name.toLowerCase().includes(sender_name.toLowerCase())) {
+          continue; // Bỏ qua nếu không khớp người gửi
+        }
+      }
+      if (receiver_name && n.receiver_name) {
+        if (
+          !n.receiver_name.toLowerCase().includes(receiver_name.toLowerCase())
+        ) {
+          continue; // Bỏ qua nếu không khớp người nhận
+        }
+      }
+
+      let owner_name = null;
+      if (n.apartment_id) {
+        const ownerId = await kv.get(
+          `residents:ownerByApartment:${n.apartment_id}`
+        );
+        if (ownerId) {
+          const owner = await kv.get(residentKey(ownerId));
+          owner_name = owner?.full_name || null;
+        }
+      }
+      results.push({ ...n, owner_name });
+    }
     res.json(results);
-  });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// POST create notification
-app.post("/notifications", (req, res) => {
-  const { apartment_id, content } = req.body || {};
+app.post("/notifications", async (req, res) => {
+  const { apartment_id, content, sender_name, receiver_name } = req.body || {}; // Nhận thêm trường
   if (!apartment_id || !content) {
     return res.status(400).json({ error: "Thiếu apartment_id hoặc content" });
   }
-  const sql = `INSERT INTO notifications (apartment_id, content) VALUES (?, ?)`;
-  db.query(sql, [apartment_id, content], (err, result) => {
-    if (err) return res.status(500).json({ error: err.message });
-    res
-      .status(201)
-      .json({ message: "Thông báo được tạo", id: result.insertId });
-  });
+  try {
+    const id = await nextId("seq:notification");
+    const nowIso = new Date().toISOString();
+    const noti = {
+      id,
+      apartment_id,
+      content,
+      sender_name: sender_name || "Ban Quản Trị", // Mặc định nếu thiếu
+      receiver_name: receiver_name || null,
+      notification_date: nowIso,
+      sent_date: null,
+    };
+
+    await kv.set(notificationKey(id), noti);
+    await kv.zadd("notifications:all", {
+      score: Date.parse(nowIso),
+      member: String(id),
+    });
+    res.status(201).json({ message: "Thông báo được tạo", id });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// PATCH mark notification as sent
-app.patch("/notifications/:id/send", (req, res) => {
+app.patch("/notifications/:id/send", async (req, res) => {
   const { id } = req.params;
-  const sql = `UPDATE notifications SET sent_date = NOW() WHERE id = ?`;
-  db.query(sql, [id], (err, result) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (result.affectedRows === 0)
-      return res.status(404).json({ error: "Notification not found" });
+  try {
+    const noti = await kv.get(notificationKey(id));
+    if (!noti) return res.status(404).json({ error: "Notification not found" });
+
+    noti.sent_date = new Date().toISOString();
+    await kv.set(notificationKey(id), noti);
     res.json({ message: "Notification marked as sent" });
-  });
-});
-
-// DELETE notification
-app.delete("/notifications/:id", (req, res) => {
-  const { id } = req.params;
-  db.query("DELETE FROM notifications WHERE id = ?", [id], (err, result) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (result.affectedRows === 0)
-      return res.status(404).json({ error: "Notification not found" });
-    res.json({ message: "Notification deleted" });
-  });
-});
-
-// DELETE user (soft delete) - chỉ đặt state = 'inactive'
-app.delete("/residents/:id", (req, res) => {
-  const { id } = req.params;
-  if (!id) return res.status(400).json({ error: "Thiếu id" });
-
-  // 1) Kiểm tra resident có tồn tại không
-  db.query("SELECT id, state FROM user WHERE id = ?", [id], (err, rows) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (!rows || rows.length === 0) {
-      return res.status(404).json({ error: "Không tìm thấy cư dân" });
-    }
-
-    // Nếu đã inactive rồi thì trả về thông báo tương ứng
-    const currentState = rows[0].state;
-    if (currentState && String(currentState).toLowerCase() === "inactive") {
-      return res.json({
-        message: "Resident đã ở trạng thái inactive (đã xóa mềm trước đó)",
-      });
-    }
-
-    // 2) Thực hiện soft delete: set state = 'inactive'
-    const sql = `UPDATE user SET state = 'inactive' WHERE id = ?`;
-    db.query(sql, [id], (err2, result) => {
-      if (err2) return res.status(500).json({ error: err2.message });
-      if (result.affectedRows === 0)
-        return res.status(404).json({ error: "Không tìm thấy cư dân" });
-      return res.json({
-        message: "Resident soft-deleted (state set to inactive)",
-      });
-    });
-  });
-});
-// -------- Payments listing & transaction endpoints --------
-
-// GET all payments (with user name)
-app.get("/payments", (req, res) => {
-  const sql = `
-    SELECT p.*, r.full_name AS resident_name, r.apartment_id
-    FROM payments p
-    LEFT JOIN user r ON p.resident_id = r.id
-    ORDER BY p.created_at DESC
-  `;
-  db.query(sql, (err, results) => {
-    if (err) return res.status(500).json({ error: err.message });
-    // convert state 0/1 into readable
-    const mapped = results.map((p) => ({
-      ...p,
-      is_paid: p.state === 1,
-      status_text: p.state === 1 ? "Đã thanh toán" : "Chưa thanh toán",
-    }));
-    res.json(mapped);
-  });
-});
-
-// GET payments by resident_id (same as /payment-status but paginated/limited optionally)
-app.get("/payments/by-resident/:resident_id", (req, res) => {
-  const { resident_id } = req.params;
-  const sql = `
-    SELECT p.*, r.full_name AS resident_name, r.apartment_id
-    FROM payments p
-    LEFT JOIN user r ON p.resident_id = r.id
-    WHERE p.resident_id = ?
-    ORDER BY p.created_at DESC
-  `;
-  db.query(sql, [resident_id], (err, results) => {
-    if (err) return res.status(500).json({ error: err.message });
-    const mapped = results.map((p) => ({
-      ...p,
-      is_paid: p.state === 1,
-      status_text: p.state === 1 ? "Đã thanh toán" : "Chưa thanh toán",
-    }));
-    res.json(mapped);
-  });
-});
-
-// GET one payment by id
-app.get("/payments/:id", (req, res) => {
-  const { id } = req.params;
-  const sql = `
-    SELECT p.*, r.full_name AS resident_name, r.apartment_id
-    FROM payments p
-    LEFT JOIN user r ON p.resident_id = r.id
-    WHERE p.id = ?
-    LIMIT 1
-  `;
-  db.query(sql, [id], (err, results) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (!results || results.length === 0)
-      return res.status(404).json({ error: "Payment not found" });
-    const p = results[0];
-    p.is_paid = p.state === 1;
-    p.status_text = p.state === 1 ? "Đã thanh toán" : "Chưa thanh toán";
-    res.json(p);
-  });
-});
-
-// PATCH: cập nhật trạng thái thanh toán (state) cho payment
-
-app.patch("/payments/:id", (req, res) => {
-  const { id } = req.params;
-  let state = req.body.state;
-  // Chấp nhận cả số và chuỗi "0"/"1"
-  if (typeof state === "string") {
-    state = Number(state);
-  }
-  if (![0, 1].includes(state)) {
-    return res
-      .status(400)
-      .json({ error: "Giá trị state không hợp lệ (chỉ nhận 0 hoặc 1)" });
-  }
-  if (state === 1) {
-    // Nếu chuyển sang success, cập nhật cả state và payment_date bằng ngày hiện tại GMT+7
-    const vnDate = dayjs().tz("Asia/Ho_Chi_Minh").format("YYYY-MM-DD");
-    const sql = `
-      UPDATE payments
-      SET state = 1, payment_date = ?
-      WHERE id = ?
-    `;
-    db.query(sql, [vnDate, id], (err, result) => {
-      if (err) return res.status(500).json({ error: err.message });
-      if (result.affectedRows === 0)
-        return res
-          .status(404)
-          .json({ error: "Không tìm thấy giao dịch để cập nhật" });
-      res.json({
-        message: "Cập nhật trạng thái và ngày thanh toán thành công",
-      });
-    });
-  } else {
-    // Nếu là 0, cập nhật state về 0 và xóa ngày thanh toán
-    const sql = `
-      UPDATE payments
-      SET state = 0, payment_date = NULL
-      WHERE id = ?
-    `;
-    db.query(sql, [id], (err, result) => {
-      if (err) return res.status(500).json({ error: err.message });
-      if (result.affectedRows === 0)
-        return res
-          .status(404)
-          .json({ error: "Không tìm thấy giao dịch để cập nhật" });
-      res.json({
-        message: "Cập nhật trạng thái về chưa thanh toán thành công",
-      });
-    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
-// -------- PUT /notifications/:id — chỉnh sửa thông báo --------
-app.put("/notifications/:id", (req, res) => {
+app.put("/notifications/:id", async (req, res) => {
   const { id } = req.params;
-  const { apartment_id, content, notification_date, sent_date } =
-    req.body || {};
+  const {
+    apartment_id,
+    content,
+    notification_date,
+    sent_date,
+    sender_name,
+    receiver_name,
+  } = req.body || {}; // Thêm
 
   if (!id) return res.status(400).json({ error: "Thiếu id thông báo" });
-
-  // 1️⃣ Chuẩn bị các trường cần cập nhật (chỉ bao gồm trường có giá trị không rỗng)
-  const updateFields = [];
-  const updateParams = [];
-
-  // apartment_id
-  if (apartment_id !== undefined && apartment_id.trim() !== "") {
-    updateFields.push("apartment_id = ?");
-    updateParams.push(apartment_id.trim());
-  } else if (apartment_id === "") {
-    // Báo lỗi nếu trường NOT NULL bị xóa trắng
-    return res
-      .status(400)
-      .json({ error: "Trường Người nhận (apartment_id) không được để trống." });
-  }
-
-  // content
-  if (content !== undefined && content.trim() !== "") {
-    updateFields.push("content = ?");
-    updateParams.push(content.trim());
-  } else if (content === "") {
-    // Báo lỗi nếu trường NOT NULL bị xóa trắng
-    return res
-      .status(400)
-      .json({ error: "Trường Nội dung không được để trống." });
-  }
-
-  // Các trường tùy chọn khác (notification_date, sent_date)
-  if (notification_date !== undefined) {
-    updateFields.push("notification_date = ?");
-    updateParams.push(notification_date || null);
-  }
-  if (sent_date !== undefined) {
-    updateFields.push("sent_date = ?");
-    updateParams.push(sent_date); // Giá trị này có thể là null nếu muốn xóa ngày gửi
-  }
-
-  // Kiểm tra nếu không có trường nào để cập nhật (không phải lỗi, nhưng là 400 hợp lý)
-  if (updateFields.length === 0) {
-    return res
-      .status(400)
-      .json({ error: "Không có trường nào hợp lệ để cập nhật." });
-  }
-
-  // Thêm ID vào cuối danh sách tham số
-  updateParams.push(id);
-
-  // 2️⃣ Cập nhật thông báo
-  const sql = `UPDATE notifications SET ${updateFields.join(
-    ", "
-  )} WHERE id = ?`;
-
-  // Bỏ qua checkSql do đã kiểm tra ở FE và sẽ kiểm tra affectedRows
-  db.query(sql, updateParams, (err2, result) => {
-    if (err2) return res.status(500).json({ error: err2.message });
-
-    if (result.affectedRows === 0) {
-      // Nếu không có dòng nào bị ảnh hưởng, có nghĩa là ID không tồn tại
+  try {
+    const noti = await kv.get(notificationKey(id));
+    if (!noti)
       return res
         .status(404)
         .json({ error: "Không tìm thấy thông báo để cập nhật" });
-    }
 
-    // Cập nhật thành công (200 OK)
+    const update = { ...noti };
+    if (apartment_id !== undefined) {
+      if (apartment_id.trim() === "")
+        return res
+          .status(400)
+          .json({ error: "Trường Người nhận không được để trống." });
+      update.apartment_id = apartment_id.trim();
+    }
+    if (content !== undefined) {
+      if (content.trim() === "")
+        return res
+          .status(400)
+          .json({ error: "Trường Nội dung không được để trống." });
+      update.content = content.trim();
+    }
+    if (notification_date !== undefined)
+      update.notification_date = notification_date || null;
+    if (sent_date !== undefined) update.sent_date = sent_date || null;
+
+    // Cập nhật thêm
+    if (sender_name !== undefined) update.sender_name = sender_name;
+    if (receiver_name !== undefined) update.receiver_name = receiver_name;
+
+    await kv.set(notificationKey(id), update);
     res.json({ message: "Cập nhật thông báo thành công" });
-  });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// -------- DELETE payment (xóa hẳn giao dịch) --------
-app.delete("/payments/:id", (req, res) => {
+app.delete("/notifications/:id", async (req, res) => {
   const { id } = req.params;
+  try {
+    const noti = await kv.get(notificationKey(id));
+    if (!noti) return res.status(404).json({ error: "Notification not found" });
 
-  if (!id) return res.status(400).json({ error: "Thiếu id" });
+    await kv.del(notificationKey(id));
+    await kv.zrem("notifications:all", String(id));
+    res.json({ message: "Notification deleted" });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
-  // 1️⃣ Kiểm tra giao dịch có tồn tại không
-  const checkSql = "SELECT id FROM payments WHERE id = ? LIMIT 1";
-  db.query(checkSql, [id], (err, rows) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (!rows || rows.length === 0) {
-      return res.status(404).json({ error: "Không tìm thấy giao dịch để xóa" });
+// ================== SERVICES ==================
+const SERVICE_TYPES = ["Dịch vụ trung cư", "Khiếu nại", "Khai báo tạm trú"];
+const HANDLER_BY_TYPE = {
+  "Dịch vụ trung cư": "Ban quản trị",
+  "Khiếu nại": "Công an",
+  "Khai báo tạm trú": "Ban quản trị",
+};
+const SERVICE_STATUS = ["Đã ghi nhận", "Đã xử lý"];
+const PROBLEMS = [
+  "Phản hồi chậm",
+  "Thiếu chuyên nghiệp",
+  "Chi phí đắt",
+  "Ko vấn đề",
+  "Chưa có phản ánh từ cư dân",
+];
+const RATES = [
+  "Chất lượng cao",
+  "Chất lượng tốt",
+  "Chất lượng ổn",
+  "Chất lượng kém",
+  "Chưa có đánh giá từ cư dân",
+];
+
+app.post("/services", async (req, res) => {
+  const {
+    apartment_id,
+    service_type,
+    content,
+    note,
+    problems,
+    rates,
+    scripts,
+    servicestatus,
+  } = req.body || {};
+
+  try {
+    if (!apartment_id || !service_type || !content) {
+      return res.status(400).json({
+        error: "Thiếu apartment_id, service_type hoặc content",
+      });
     }
 
-    // 2️⃣ Xóa hẳn giao dịch
-    const deleteSql = "DELETE FROM payments WHERE id = ?";
-    db.query(deleteSql, [id], (err2, result) => {
-      if (err2) return res.status(500).json({ error: err2.message });
-      if (result.affectedRows === 0) {
-        return res.status(404).json({
-          error: "Không thể xóa giao dịch (có thể đã bị xóa trước đó)",
+    if (!SERVICE_TYPES.includes(service_type)) {
+      return res.status(400).json({
+        error: "service_type không hợp lệ",
+      });
+    }
+
+    const serviceStatusValue =
+      servicestatus && SERVICE_STATUS.includes(servicestatus)
+        ? servicestatus
+        : "Đã ghi nhận";
+
+    const problemsValue =
+      problems && PROBLEMS.includes(problems) ? problems : null;
+    if (!PROBLEMS.includes(problemsValue)) {
+      return res.status(400).json({ error: `problems không hợp lệ` });
+    }
+
+    const ratesValue = rates && RATES.includes(rates) ? rates : null;
+    if (!RATES.includes(ratesValue)) {
+      return res.status(400).json({ error: `rates không hợp lệ` });
+    }
+
+    const ben_xu_ly = HANDLER_BY_TYPE[service_type];
+    const nowIso = new Date().toISOString();
+    const id = await nextId("seq:service");
+
+    const service = {
+      id,
+      apartment_id,
+      service_type,
+      content,
+      ben_xu_ly,
+      servicestatus: serviceStatusValue,
+      handle_date: nowIso,
+      note: note || null,
+      problems: problemsValue || "Chưa có phản ánh từ cư dân",
+      rates: ratesValue || "Chưa có đánh giá từ cư dân",
+      scripts: scripts || null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    await kv.set(serviceKey(id), service);
+    await kv.zadd("services:all", {
+      score: Date.parse(nowIso),
+      member: String(id),
+    });
+    await kv.zadd(`services:apartment:${apartment_id}`, {
+      score: Date.parse(nowIso),
+      member: String(id),
+    });
+
+    return res.status(201).json({
+      message: "Tạo yêu cầu dịch vụ thành công",
+      service_id: id,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/services", async (req, res) => {
+  try {
+    const ids = await kv.zrange("services:all", 0, -1, { rev: true });
+    const services = await Promise.all(ids.map((id) => kv.get(serviceKey(id))));
+    res.json(services.filter(Boolean));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/services/by-apartment/:apartment_id", async (req, res) => {
+  const { apartment_id } = req.params;
+  try {
+    const ids = await kv.zrange(`services:apartment:${apartment_id}`, 0, -1, {
+      rev: true,
+    });
+    const services = await Promise.all(ids.map((id) => kv.get(serviceKey(id))));
+    res.json(services.filter(Boolean));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/services/:id", async (req, res) => {
+  const { id } = req.params;
+  try {
+    const service = await kv.get(serviceKey(id));
+    if (!service)
+      return res.status(404).json({ error: "Không tìm thấy dịch vụ" });
+    res.json(service);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch("/services/:id", async (req, res) => {
+  const { id } = req.params;
+  const {
+    service_type,
+    content,
+    servicestatus,
+    note,
+    problems,
+    rates,
+    scripts,
+  } = req.body || {};
+
+  try {
+    let service = await kv.get(serviceKey(id));
+    if (!service)
+      return res.status(404).json({ error: "Không tìm thấy dịch vụ" });
+
+    if (service_type !== undefined || content !== undefined) {
+      const newServiceType =
+        service_type !== undefined ? service_type : service.service_type;
+      const newContent = content !== undefined ? content : service.content;
+
+      if (!SERVICE_TYPES.includes(newServiceType)) {
+        return res.status(400).json({ error: "service_type không hợp lệ" });
+      }
+      service.service_type = newServiceType;
+      service.content = newContent;
+      service.ben_xu_ly = HANDLER_BY_TYPE[newServiceType];
+    }
+
+    if (servicestatus !== undefined) {
+      if (!SERVICE_STATUS.includes(servicestatus)) {
+        return res.status(400).json({ error: "servicestatus không hợp lệ" });
+      }
+      service.servicestatus = servicestatus;
+      if (servicestatus === "Đã xử lý") {
+        service.handle_date = new Date().toISOString();
+      }
+    }
+
+    if (note !== undefined) service.note = note || null;
+    if (problems !== undefined) {
+      if (!PROBLEMS.includes(problems))
+        return res.status(400).json({ error: `problems không hợp lệ` });
+      service.problems = problems;
+    }
+    if (rates !== undefined) {
+      if (!RATES.includes(rates))
+        return res.status(400).json({ error: `rates không hợp lệ` });
+      service.rates = rates;
+    }
+    if (scripts !== undefined) service.scripts = scripts || null;
+
+    service.updated_at = new Date().toISOString();
+    await kv.set(serviceKey(id), service);
+
+    return res.json({ message: "Cập nhật dịch vụ thành công" });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete("/services/:id", async (req, res) => {
+  const { id } = req.params;
+  if (!id) return res.status(400).json({ error: "Thiếu id" });
+  try {
+    const service = await kv.get(serviceKey(id));
+    if (!service)
+      return res.status(404).json({ error: "Không tìm thấy dịch vụ để xóa" });
+
+    await kv.del(serviceKey(id));
+    await kv.zrem("services:all", String(id));
+    await kv.zrem(`services:apartment:${service.apartment_id}`, String(id));
+    res.json({ message: "Đã xóa dịch vụ thành công" });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ================== FORMS ==================
+app.post("/forms", async (req, res) => {
+  const {
+    full_name,
+    apartment_id,
+    cccd,
+    dob,
+    start_date,
+    end_date,
+    note,
+    service_id,
+  } = req.body || {};
+
+  try {
+    if (!full_name || !apartment_id) {
+      return res.status(400).json({
+        error: "Thiếu full_name hoặc apartment_id",
+      });
+    }
+
+    const id = await nextId("seq:form");
+    const nowIso = new Date().toISOString();
+    const form = {
+      id,
+      full_name,
+      apartment_id,
+      cccd: cccd || null,
+      dob: dob || null,
+      start_date: start_date || null,
+      end_date: end_date || null,
+      note: note || null,
+      service_id: service_id || null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    await kv.set(formKey(id), form);
+    await kv.zadd("forms:all", {
+      score: Date.parse(nowIso),
+      member: String(id),
+    });
+    await kv.zadd(`forms:apartment:${apartment_id}`, {
+      score: Date.parse(nowIso),
+      member: String(id),
+    });
+    if (service_id) {
+      await kv.zadd(`forms:service:${service_id}`, {
+        score: Date.parse(nowIso),
+        member: String(id),
+      });
+    }
+
+    return res
+      .status(201)
+      .json({ message: "Tạo form thành công", form_id: id });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/forms", async (req, res) => {
+  try {
+    const ids = await kv.zrange("forms:all", 0, -1, { rev: true });
+    const forms = await Promise.all(ids.map((id) => kv.get(formKey(id))));
+    res.json(forms.filter(Boolean));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/forms/:id", async (req, res) => {
+  const { id } = req.params;
+  try {
+    const form = await kv.get(formKey(id));
+    if (!form) return res.status(404).json({ error: "Không tìm thấy form" });
+    res.json(form);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/forms/by-apartment/:apartment_id", async (req, res) => {
+  const { apartment_id } = req.params;
+  try {
+    const ids = await kv.zrange(`forms:apartment:${apartment_id}`, 0, -1, {
+      rev: true,
+    });
+    const forms = await Promise.all(ids.map((id) => kv.get(formKey(id))));
+    res.json(forms.filter(Boolean));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/forms/by-service/:service_id", async (req, res) => {
+  const { service_id } = req.params;
+  try {
+    const ids = await kv.zrange(`forms:service:${service_id}`, 0, -1, {
+      rev: true,
+    });
+    const forms = await Promise.all(ids.map((id) => kv.get(formKey(id))));
+    res.json(forms.filter(Boolean));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch("/forms/:id", async (req, res) => {
+  const { id } = req.params;
+  const {
+    full_name,
+    apartment_id,
+    cccd,
+    dob,
+    start_date,
+    end_date,
+    note,
+    service_id,
+  } = req.body || {};
+
+  try {
+    let form = await kv.get(formKey(id));
+    if (!form) return res.status(404).json({ error: "Không tìm thấy form" });
+
+    const oldApartment = form.apartment_id;
+    const oldServiceId = form.service_id;
+
+    if (full_name !== undefined) form.full_name = full_name || "";
+    if (apartment_id !== undefined) form.apartment_id = apartment_id || "";
+    if (cccd !== undefined) form.cccd = cccd || null;
+    if (dob !== undefined) form.dob = dob || null;
+    if (start_date !== undefined) form.start_date = start_date || null;
+    if (end_date !== undefined) form.end_date = end_date || null;
+    if (note !== undefined) form.note = note || null;
+    if (service_id !== undefined) form.service_id = service_id || null;
+
+    form.updated_at = new Date().toISOString();
+    await kv.set(formKey(id), form);
+
+    if (apartment_id !== undefined && apartment_id !== oldApartment) {
+      await kv.zrem(`forms:apartment:${oldApartment}`, String(id));
+      await kv.zadd(`forms:apartment:${form.apartment_id}`, {
+        score: Date.parse(form.created_at || form.updated_at),
+        member: String(id),
+      });
+    }
+
+    if (service_id !== undefined && service_id !== oldServiceId) {
+      if (oldServiceId)
+        await kv.zrem(`forms:service:${oldServiceId}`, String(id));
+      if (form.service_id) {
+        await kv.zadd(`forms:service:${form.service_id}`, {
+          score: Date.parse(form.created_at || form.updated_at),
+          member: String(id),
         });
       }
-      res.json({ message: "Đã xóa giao dịch thành công" });
-    });
-  });
-});
-
-// -------- Helper / health --------
-app.get("/health", (req, res) => res.json({ ok: true }));
-
-app.listen(port, () => {
-  console.log(`Server is running on port ${port}`);
-});
-// -------- API ĐĂNG NHẬP --------
-app.post("/login", (req, res) => {
-  const { username, password, role } = req.body;
-
-  if (!username || !password || !role) {
-    return res
-      .status(400)
-      .json({ error: "Thiếu username, password hoặc role" });
-  }
-
-  // Cho phép đăng nhập bằng email hoặc phone, và đúng role
-  const sql = `SELECT * FROM user WHERE (email = ? OR phone = ?) AND password = ? AND role = ? LIMIT 1`;
-
-  db.query(sql, [username, username, password, role], (err, results) => {
-    if (err) return res.status(500).json({ error: err.message });
-
-    if (results.length === 0) {
-      // Đăng nhập thất bại
-      return res
-        .status(401)
-        .json({ error: "Sai tài khoản, mật khẩu hoặc vai trò" });
     }
 
-    // Đăng nhập thành công
-    const user = results[0];
-    delete user.password; // Xóa password trước khi gửi về FE
+    return res.json({ message: "Cập nhật form thành công" });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
 
-    res.json({ message: "Đăng nhập thành công", user: user });
-  });
+app.delete("/forms/:id", async (req, res) => {
+  const { id } = req.params;
+  if (!id) return res.status(400).json({ error: "Thiếu id" });
+  try {
+    const form = await kv.get(formKey(id));
+    if (!form)
+      return res.status(404).json({ error: "Không tìm thấy form để xóa" });
+
+    await kv.del(formKey(id));
+    await kv.zrem("forms:all", String(id));
+    await kv.zrem(`forms:apartment:${form.apartment_id}`, String(id));
+    if (form.service_id) {
+      await kv.zrem(`forms:service:${form.service_id}`, String(id));
+    }
+    res.json({ message: "Đã xóa form thành công" });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 module.exports = app;
